@@ -36,11 +36,18 @@ public enum LEDOrbLayout {
     ]
 
     /// 一组一种意思：先是在跑的个数，再是等你回答、失败、刚完成没看过（绿）的个数，没有就不出。
-    /// 全部完成显示绿色 OK，过几分钟没新任务换成休眠 Zz（D-91）；暂停或无法判断显示 ?。
+    /// 全部完成时优先显示未读数，全部已看后才显示 OK 或 Zz（D-91）。
     public static func groups(running: Int, waiting: Int, failed: Int, fresh: Int = 0, allDone: Bool,
                               sleeping: Bool = false, unknown: Bool) -> [Group] {
-        if unknown { return [Group(text: "?", tone: .idle)] }
-        if allDone { return [Group(text: sleeping ? "Zz" : "OK", tone: .done)] }
+        if unknown {
+            var result = [Group(text: "?", tone: .idle)]
+            if fresh > 0 { result.append(Group(text: text(fresh), tone: .done)) }
+            return result
+        }
+        if allDone {
+            let label = fresh > 0 ? text(fresh) : (sleeping ? "Zz" : "OK")
+            return [Group(text: label, tone: .done)]
+        }
         var result = [Group(text: text(running), tone: running > 0 ? .running : .idle)]
         if waiting > 0 { result.append(Group(text: text(waiting), tone: .waiting)) }
         if failed > 0 { result.append(Group(text: text(failed), tone: .failed)) }

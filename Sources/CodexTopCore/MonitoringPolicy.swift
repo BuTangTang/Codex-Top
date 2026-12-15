@@ -43,6 +43,8 @@ public struct MonitorPreferences: Codable, Equatable, Sendable {
     public var finishedRetentionDays: Int?
     public var automaticallyRemovedIDs: Set<String>?
     public var retentionProtectedIDs: Set<String>?
+    /// D-91：仅保存尚未查看的根任务编号和发现完成的时间。旧版偏好没有此字段。
+    public var unseenFinishedAt: [String: Date]?
     // REQ-003：Claude Code 来源。全部可选，旧设置文件照常读取；未设置时默认开启。
     public var claudeEnabled: Bool?
     public var claudeHome: String?
@@ -179,7 +181,8 @@ public enum MonitoringPolicy {
                     retired.remove(root.id)
                     if !preferences.excludedIDs.contains(root.id) { preferences.selectedIDs.insert(root.id) }
                 }
-            } else if expired && preferences.retentionProtectedIDs?.contains(root.id) != true {
+            } else if expired && preferences.retentionProtectedIDs?.contains(root.id) != true
+                        && preferences.unseenFinishedAt?[root.id] == nil {
                 preferences.selectedIDs.remove(root.id)
                 retired.insert(root.id)
             }
@@ -197,6 +200,7 @@ public enum MonitoringPolicy {
         let removed = original.subtracting(draft), added = draft.subtracting(original)
         preferences.selectedIDs.subtract(removed)
         preferences.selectedIDs.formUnion(added)
+        for id in removed { preferences.unseenFinishedAt?[id] = nil }
         preferences.excludedIDs.formUnion(removed)
         preferences.excludedIDs.subtract(added)
         var protected = preferences.retentionProtectedIDs ?? []

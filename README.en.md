@@ -30,12 +30,13 @@ All modes share one watch list. The top-right “＋” picks tasks and “⋯�
 
 - White number = running tasks; amber = waiting for your answer or approval; red = failed; green = just finished and not yet seen.
 - While something runs, a blue comet circles clockwise. When a task finishes, starts waiting, or fails, the comet turns green, amber, or red in place for two laps. With nothing running it slows to a stop.
-- When everything is done it shows a green OK with a short charge-up celebration, then a slowly breathing Zz after 5 minutes without new work.
+- When everything is done, the green count stays visible until you review the results. The orb then shows OK and switches to Zz after 5 minutes without new work.
 - Dots are aligned to device pixels on both 1x external and 2x built-in displays.
 
 ### The task panel
 
 - Sections: needs you → just finished → in progress → finished (collapsible).
+- Just finished reminders never expire and survive a restart. Open a task in Codex Top, mark it as seen, or mark all visible results as seen to clear reminders. A new run or removing a task from the watch list also clears its reminder.
 - Each row has a vertical status light on the left and a monospaced timer on the right; waiting and failed rows carry a tag. When no reliable start time exists it shows `--:--` instead of guessing.
 - With both Codex and Claude Code tasks present, each row starts with a CX or CC mark.
 - Within each section, rows are ordered by start time, newest first; new output never reorders rows, only a state change (waiting, finished) moves a task to another section.
@@ -49,7 +50,7 @@ All modes share one watch list. The top-right “＋” picks tasks and “⋯�
 ### Watch rules
 
 - With auto-watch on, newly started tasks — and older tasks that start running or waiting again — join the watch list; tasks you removed by hand stay out.
-- Finished tasks drop off after a set number of days; you can also right-click “Stop watching”.
+- Finished tasks drop off after a set number of days unless they have unseen results. You can also right-click “Stop watching”.
 - Subtasks roll up into their parent task.
 
 ### Claude Code

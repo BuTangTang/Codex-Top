@@ -47,11 +47,7 @@ final class TaskStorePublicationTests: XCTestCase {
         var busy: [Bool] = []
         let subscription = store.refreshState.$isRefreshing.dropFirst().sink { busy.append($0) }
         store.onChange = { layoutUpdates += 1 }
-        let log = directory.appendingPathComponent("task.jsonl")
-        let handle = try FileHandle(forWritingTo: log)
-        try handle.seekToEnd()
-        try handle.write(contentsOf: event("task_complete"))
-        try handle.close()
+        try appendEvent("task_complete", to: directory.appendingPathComponent("task.jsonl"))
         await store.refresh()
         XCTAssertEqual(store.selected.first?.activity.phase, .completed)
         XCTAssertEqual(store.completionSequence, 1)
@@ -63,6 +59,7 @@ final class TaskStorePublicationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.selected.first?.activity.phase, .unknown)
         XCTAssertNotNil(store.sourceWarning)
+        XCTAssertTrue(store.freshTasks.isEmpty, "数据不可用时不能把未读记录当成完成证据")
         let afterFailure = layoutUpdates
         await store.refresh()
         XCTAssertEqual(layoutUpdates, afterFailure)
@@ -70,10 +67,130 @@ final class TaskStorePublicationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.selected.first?.activity.phase, .completed)
         XCTAssertNil(store.sourceWarning)
+        XCTAssertEqual(store.freshTasks.map(\.id), ["synthetic"])
+        XCTAssertEqual(store.completionSequence, 1, "读取恢复不重复提醒")
         XCTAssertGreaterThan(layoutUpdates, afterFailure)
         XCTAssertEqual(busy, [true, false, true, false, true, false, true, false])
         XCTAssertFalse(store.refreshing, "数据源失败及恢复后仍须解除刷新按钮的忙碌禁用")
+        store.markFinishedSeen("synthetic")
+        try FileManager.default.moveItem(at: database, to: backup)
+        await store.refresh()
+        try FileManager.default.moveItem(at: backup, to: database)
+        await store.refresh()
+        XCTAssertTrue(store.freshTasks.isEmpty, "恢复后不能把已经看过的结果重新算作未读")
+        XCTAssertEqual(store.completionSequence, 1)
         withExtendedLifetime(subscription) {}
+    }
+
+    /// 用同一个合成时钟跨过旧的十分钟期限和默认七天自动移出期限。
+    @MainActor func testUnseenCompletionSurvivesTimeAndRestartUntilSeen() async throws {
+        let directory = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TaskStore(stateDirectory: directory)
+        await store.refresh()
+        try appendEvent("task_complete", to: directory.appendingPathComponent("task.jsonl"))
+        await store.refresh()
+        let original = try XCTUnwrap(store.freshFinished["synthetic"])
+
+        await store.refresh(now: original.addingTimeInterval(11 * 60))
+        XCTAssertEqual(store.freshTasks.map(\.id), ["synthetic"])
+        XCTAssertTrue(store.finished.isEmpty)
+        XCTAssertTrue(store.ledGroups(sleeping: true).contains(.init(text: "1", tone: .done)))
+
+        let later = original.addingTimeInterval(8 * 86_400)
+        await store.refresh(now: later)
+        XCTAssertEqual(store.preferences.selectedIDs, ["synthetic"])
+        XCTAssertEqual(store.freshFinished["synthetic"], original)
+        let restored = TaskStore(stateDirectory: directory)
+        await restored.refresh(now: later)
+        XCTAssertEqual(restored.freshFinished["synthetic"], original, "重启不能重置完成时间")
+        XCTAssertEqual(restored.completionSequence, 0, "恢复未读不重播完成动画")
+        XCTAssertEqual(restored.deviceListedTasks().map(\.section), [.fresh])
+
+        restored.markFinishedSeen("synthetic")
+        await restored.refresh(now: later)
+        XCTAssertTrue(restored.freshTasks.isEmpty)
+        XCTAssertEqual(restored.preferences.automaticallyRemovedIDs, ["synthetic"], "已看后恢复原有的自动移出规则")
+    }
+
+    @MainActor func testSeeingOneOrAllCompletionsPersistsWithoutReplayingHistory() async throws {
+        let directory = try makeFixture(extraTasks: ["second": "task_started", "history": "task_complete", "running": "task_started"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TaskStore(stateDirectory: directory)
+        await store.refresh()
+        XCTAssertTrue(store.freshTasks.isEmpty, "旧偏好首次读取已完成的任务不补报")
+        try appendEvent("task_complete", to: directory.appendingPathComponent("task.jsonl"))
+        try appendEvent("task_complete", to: directory.appendingPathComponent("second.jsonl"))
+        await store.refresh()
+        XCTAssertEqual(Set(store.freshTasks.map(\.id)), ["synthetic", "second"])
+        XCTAssertEqual(store.ledGroups().map(\.text), ["1", "2"])
+        store.markFinishedSeen("synthetic")
+        XCTAssertEqual(store.ledGroups().map(\.text), ["1", "1"])
+
+        let restored = TaskStore(stateDirectory: directory)
+        var resizedTo: [String] = []
+        restored.onChange = { [weak restored] in resizedTo = restored?.ledGroups().map(\.text) ?? [] }
+        await restored.refresh()
+        XCTAssertEqual(resizedTo, ["1", "1"], "首次调整窗口宽度时必须包含恢复的未读数字")
+        restored.paused = true
+        XCTAssertEqual(resizedTo, ["?"])
+        restored.paused = false
+        XCTAssertEqual(resizedTo, ["1", "1"])
+        XCTAssertEqual(restored.freshTasks.map(\.id), ["second"])
+        XCTAssertEqual(Set(restored.finished.map(\.id)), ["history", "synthetic"])
+        restored.markAllFinishedSeen()
+        XCTAssertEqual(restored.ledGroups().map(\.text), ["1"])
+        let afterAllSeen = TaskStore(stateDirectory: directory)
+        await afterAllSeen.refresh()
+        XCTAssertTrue(afterAllSeen.freshTasks.isEmpty)
+        XCTAssertEqual(Set(afterAllSeen.finished.map(\.id)), ["history", "synthetic", "second"])
+    }
+
+    @MainActor func testAnotherTurnFinishingBetweenReadsReplacesOldReminder() async throws {
+        let directory = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TaskStore(stateDirectory: directory)
+        let log = directory.appendingPathComponent("task.jsonl")
+        await store.refresh()
+        try appendEvent("task_complete", to: log)
+        let now = Date()
+        await store.refresh(now: now)
+        for offset in [60.0, 120.0] {
+            let next = now.addingTimeInterval(offset)
+            try appendEvent("task_started", to: log, at: next.addingTimeInterval(-10))
+            try appendEvent("task_complete", to: log, at: next)
+            await store.refresh(now: next)
+            XCTAssertEqual(store.freshFinished, ["synthetic": next])
+            store.markAllFinishedSeen()
+        }
+        XCTAssertEqual(store.completionSequence, 3)
+    }
+
+    @MainActor func testDeselectionAndRerunClearUnseenCompletionsAcrossRestart() async throws {
+        let directory = try makeFixture(extraTasks: ["second": "task_started"])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = TaskStore(stateDirectory: directory)
+        let second = directory.appendingPathComponent("second.jsonl")
+        await store.refresh()
+        try appendEvent("task_complete", to: directory.appendingPathComponent("task.jsonl"))
+        try appendEvent("task_complete", to: second)
+        await store.refresh()
+        XCTAssertEqual(store.freshTasks.count, 2)
+
+        store.removeFromMonitoring("synthetic")
+        store.applySelection(["synthetic"], original: [])
+        XCTAssertEqual(store.freshTasks.map(\.id), ["second"], "重新关注不能找回已移除的提醒")
+        try appendEvent("task_started", to: second)
+        await store.refresh()
+        XCTAssertTrue(store.freshTasks.isEmpty)
+        let restored = TaskStore(stateDirectory: directory)
+        await restored.refresh()
+        XCTAssertTrue(restored.freshTasks.isEmpty)
+        XCTAssertEqual(restored.finished.map(\.id), ["synthetic"])
+        XCTAssertEqual(restored.active.map(\.id), ["second"])
+        try appendEvent("task_complete", to: second)
+        await restored.refresh()
+        XCTAssertEqual(restored.freshTasks.map(\.id), ["second"], "新一轮完成仍提醒")
     }
 
     /// 子任务从等待进入终态后，本轮过期判断必须读取新图，不能沿用刷新前的等待状态。
@@ -137,12 +254,7 @@ final class TaskStorePublicationTests: XCTestCase {
         await store.refresh()
         XCTAssertEqual(store.runningCount, 1)
         XCTAssertEqual(store.completionSequence, 0)
-        func append(_ type: String) throws {
-            let handle = try FileHandle(forWritingTo: childLog)
-            defer { try? handle.close() }
-            try handle.seekToEnd(); try handle.write(contentsOf: event(type))
-        }
-        try append("task_complete")
+        try appendEvent("task_complete", to: childLog)
         await store.refresh()
         XCTAssertEqual(store.completionSequence, 1)
         XCTAssertEqual(store.runningCount, 0)
@@ -152,19 +264,19 @@ final class TaskStorePublicationTests: XCTestCase {
         XCTAssertFalse(store.finished.contains { $0.id == "synthetic" })
         await store.refresh()
         XCTAssertEqual(store.completionSequence, 1, "同一完成状态不重复提示")
-        try append("task_started")
+        try appendEvent("task_started", to: childLog)
         await store.refresh()
         XCTAssertEqual(store.runningCount, 1)
         XCTAssertTrue(store.freshTasks.isEmpty, "又开始跑就不算刚完成")
         store.removeFromMonitoring("synthetic")
-        try append("task_complete")
+        try appendEvent("task_complete", to: childLog)
         await store.refresh()
         XCTAssertEqual(store.completionSequence, 1, "不提示已经取消关注的任务")
         XCTAssertTrue(store.freshTasks.isEmpty)
     }
 
     /// 使用独立临时数据库与合成事件，不接触真实任务或账号。
-    private func makeFixture() throws -> URL {
+    private func makeFixture(extraTasks: [String: String] = [:]) throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("publication-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let database = directory.appendingPathComponent("state_5.sqlite")
@@ -172,18 +284,29 @@ final class TaskStorePublicationTests: XCTestCase {
         guard sqlite3_open(database.path, &connection) == SQLITE_OK else { throw NSError(domain: "fixture", code: 1) }
         defer { sqlite3_close(connection) }
         XCTAssertEqual(sqlite3_exec(connection, "CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,rollout_path TEXT,created_at INTEGER,updated_at INTEGER,archived INTEGER)", nil, nil, nil), SQLITE_OK)
-        let log = directory.appendingPathComponent("task.jsonl")
-        try event("task_started").write(to: log)
+        var tasks = extraTasks
+        tasks["synthetic"] = "task_started"
         let now = Int(Date().timeIntervalSince1970)
-        let sql = "INSERT INTO threads VALUES('synthetic','合成任务','/synthetic','\(log.path)',\(now),\(now),0)"
-        XCTAssertEqual(sqlite3_exec(connection, sql, nil, nil, nil), SQLITE_OK)
+        for (id, type) in tasks {
+            let log = directory.appendingPathComponent(id == "synthetic" ? "task.jsonl" : "\(id).jsonl")
+            try event(type).write(to: log)
+            let sql = "INSERT INTO threads VALUES('\(id)','合成任务','/synthetic','\(log.path)',\(now),\(now),0)"
+            XCTAssertEqual(sqlite3_exec(connection, sql, nil, nil, nil), SQLITE_OK)
+        }
         var preferences = MonitorPreferences()
         preferences.codexHome = directory.path
-        preferences.selectedIDs = ["synthetic"]
+        preferences.selectedIDs = Set(tasks.keys)
         preferences.initialized = true
-        preferences.autoBaselineIDs = ["synthetic"]
+        preferences.autoBaselineIDs = preferences.selectedIDs
         try PreferencesFile(url: directory.appendingPathComponent("preferences.json")).save(preferences)
         return directory
+    }
+
+    private func appendEvent(_ type: String, to log: URL, at time: Date = Date()) throws {
+        let handle = try FileHandle(forWritingTo: log)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: event(type, at: time))
     }
 
     /// 按用例时间生成当前轮次的完整事件行，保留真实解析和状态转换路径。

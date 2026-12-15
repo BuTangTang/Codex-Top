@@ -266,7 +266,7 @@ struct SettingsView: View {
             }
             SettingsToggleRow(title: "自动加入新任务", isOn: Binding(get: { store.preferences.autoMonitor }, set: { store.setAutoMonitor($0) }),
                               help: "新建并开始执行的任务自动加入列表；你手动移出的不会再自动加回来。")
-            SettingsRow(title: "自动移出已结束", help: "只移出已停止、已完成的任务，按最近活动算。再次运行会自动回来；用＋重新加入的会保留。关掉会恢复已自动移出的任务。") {
+            SettingsRow(title: "自动移出已结束", help: "按最近活动时间移出已结束的任务。“刚完成”里还没看的任务和用＋重新加入的任务会保留。再次运行会自动回来。关掉会恢复已自动移出的任务。") {
                 Picker("", selection: Binding(get: { store.preferences.resolvedFinishedRetentionDays }, set: { store.setFinishedRetentionDays($0) })) {
                     ForEach(MonitorPreferences.finishedRetentionOptions, id: \.self) { days in
                         Text(days == 0 ? "关闭" : "\(days) 天无活动后").tag(days)

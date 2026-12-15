@@ -11,7 +11,11 @@ import CodexTopCore
 @MainActor final class TaskStore: ObservableObject {
     @Published private(set) var preferences: MonitorPreferences {
         didSet {
-            if preferences.selectedIDs != oldValue.selectedIDs { invalidateDerivedState() }
+            if preferences.selectedIDs != oldValue.selectedIDs {
+                invalidateDerivedState()
+                observations = observations.filter { preferences.selectedIDs.contains($0.key) }
+            }
+            if preferences.unseenFinishedAt != oldValue.unseenFinishedAt { freshFinishedCache = nil }
         }
     }
     @Published private(set) var tasks: [CodexTask] = []
@@ -32,16 +36,28 @@ import CodexTopCore
             if paused { cancelFastRefresh() }
             updateRolloutWatches()
             if !paused { requestFastRefresh() }
+            onChange?()
         }
     }
     let refreshState = TaskRefreshState()
     var refreshing: Bool { refreshState.isRefreshing }
     @Published private(set) var loading = true
     @Published private(set) var completionSequence = 0
-    /// D-91 刚完成、还没看过的任务：编号 → 完成时间。点开、标为已看或 10 分钟后收进“已结束”。
-    /// 悬浮球上的绿色个数就是这里还剩几个（2026-11-09 改：打开面板不再清零）。
-    @Published private(set) var freshFinished: [String: Date] = [:]
-    static let freshWindow: TimeInterval = 600
+    /// 每个关注任务上次确认的状态，区分首次读取、已在监控、完成后短暂无数据。
+    private enum Observation { case watching, completed(Date) }
+    private var observations: [String: Observation] = [:]
+    /// 未读标记可以跨重启保留。只在本轮仍能确认完成时显示，避免把读取缺口当成完成。
+    private var freshFinishedCache: [String: Date]?
+    var freshFinished: [String: Date] {
+        guard let unseen = preferences.unseenFinishedAt, !unseen.isEmpty else { return [:] }
+        if let freshFinishedCache { return freshFinishedCache }
+        var visible: [String: Date] = [:]
+        for task in graph.roots where unseen[task.id] != nil && preferences.selectedIDs.contains(task.id) {
+            if graph.activitySource(for: task).activity.phase == .completed { visible[task.id] = unseen[task.id] }
+        }
+        freshFinishedCache = visible
+        return visible
+    }
     @Published private(set) var demoPhase: TaskPhase?
     @Published private(set) var systemTheme: PanelTheme = .light
     let demo: Bool
@@ -186,11 +202,15 @@ import CodexTopCore
     }
     func markFinishedSeen(_ id: String) {
         guard freshFinished[id] != nil else { return }
-        freshFinished[id] = nil; onChange?()
+        preferences.unseenFinishedAt?[id] = nil
+        save(); onChange?()
     }
     func markAllFinishedSeen() {
-        guard !freshFinished.isEmpty else { return }
-        freshFinished = [:]; onChange?()
+        let visible = freshFinished
+        guard !visible.isEmpty else { return }
+        // 只处理面板里的提醒，暂时无法读取的任务并没有被查看。
+        preferences.unseenFinishedAt = preferences.unseenFinishedAt?.filter { visible[$0.key] == nil }
+        save(); onChange?()
     }
     /// 单独缓存已选根任务的阶段汇总；只看圆球时不排序，也不生成子任务展示文案。
     var statusSummary: MonitorStatusSummary {
@@ -206,10 +226,11 @@ import CodexTopCore
     }
     var runningCount: Int { statusSummary.running }
     var attentionCount: Int { statusSummary.attention }
-    /// 图或关注集合改变时同步清空派生缓存；不额外发布，也不缓存时间相关的刚完成分组。
+    /// 图或关注集合改变时同步清空派生缓存，不额外发布。
     private func invalidateDerivedState() {
         selectedCache = nil
         statusSummaryCache = nil
+        freshFinishedCache = nil
     }
     func start() {
         guard refreshLoop == nil else { return }
@@ -343,37 +364,34 @@ import CodexTopCore
         fastRefreshNeeded = false
     }
     /// 每轮仍读取状态并执行过期规则，仅在展示内容变化时发布和重排窗口。
-    func refresh() async {
+    func refresh(now: Date = .now) async {
         guard !stopping, !refreshing else { return }
         refreshState.isRefreshing = true
         let generation = sourceGeneration
         var needsLayout = loading
         defer {
             refreshState.isRefreshing = false
-            if loading { loading = false }
+            if !stopping, generation == sourceGeneration {
+                if loading { loading = false }
+                // 窗口按点阵内容定宽。首次恢复未读数时不能仍按读取中的问号定宽。
+                if needsLayout { onChange?() }
+            }
             updateRolloutWatches()
             scheduleFastRefresh()
         }
         do {
-            // 完成提示只比较阶段；无需为了布尔判断排序或复制带详情的展示活动。
-            let previousRefresh = lastRefresh
-            let previousGraph = graph, selectedBeforeRead = preferences.selectedIDs
-            let previousPhases = Dictionary(uniqueKeysWithValues: previousGraph.roots.filter {
-                selectedBeforeRead.contains($0.id)
-            }.map { ($0.id, previousGraph.activitySource(for: $0).activity.phase) })
             // 两个来源各自读取；Claude Code 读不到只影响它自己的任务（设计第 6 节）。
             let claudeTasks = await readClaudeTasks()
             guard !stopping, generation == sourceGeneration else { return }
             let codexSnapshot: SourceSnapshot
             do {
-                codexSnapshot = demo ? DemoTasks.snapshot(phase: demoPhase) : try await source.snapshot(recoverTimingFor: preferences.selectedIDs, monitoredRootIDs: preferences.selectedIDs)
+                codexSnapshot = demo ? DemoTasks.snapshot(phase: demoPhase) : try await source.snapshot(now: now, recoverTimingFor: preferences.selectedIDs, monitoredRootIDs: preferences.selectedIDs)
             } catch {
                 guard !stopping, generation == sourceGeneration else { return }
                 if sourceWarning != error.localizedDescription { sourceWarning = error.localizedDescription; needsLayout = true }
                 // Do not leave the previous snapshot claiming active/completed after source loss.
                 let unavailable = tasks.filter { $0.origin == .codex }.map { task in var copy = task; copy.activity = TaskActivity(detail: "数据源不可用，无法确认当前状态"); return copy } + claudeTasks
                 if tasks != unavailable { tasks = unavailable; graph = TaskGraph(tasks: tasks); needsLayout = true }
-                if needsLayout { onChange?() }
                 return
             }
             let snapshot = SourceSnapshot(tasks: codexSnapshot.tasks + claudeTasks, quota: codexSnapshot.quota,
@@ -399,31 +417,47 @@ import CodexTopCore
                 // 隐藏的读取统计不改变面板几何；整体故障提示仍立即重排。
                 if previousPanelWarning != panelWarning { needsLayout = true }
             }
-            lastRefresh = snapshot.observedAt
             var nextPreferences = preferences
             Self.applyClaudeBaseline(&nextPreferences, claudeTasks: claudeTasks)
             MonitoringPolicy.reconcile(&nextPreferences, tasks: tasks, graph: graph, now: snapshot.observedAt)
             if demo && !preferences.initialized { nextPreferences.selectedIDs = Set(graph.roots.prefix(4).map(\.id)) }
+            reconcileCompletions(&nextPreferences, now: snapshot.observedAt)
+            lastRefresh = snapshot.observedAt
             if preferences != nextPreferences { preferences = nextPreferences; save(); needsLayout = true }
-            // 完成时间要在上一轮刷新之后（留 2 分钟余量）才算“刚完成”：启动后压缩记录读完、状态从未知变成
-            // 早就完成的，不算（2026-11-09 用户：“连续跳出来两次 14 个任务完成”）。
-            let completedAfter = previousRefresh.map { $0.addingTimeInterval(-120) } ?? .distantFuture
-            let justCompleted = graph.roots.filter { task in
-                guard preferences.selectedIDs.contains(task.id), let old = previousPhases[task.id] else { return false }
-                let activity = graph.activitySource(for: task).activity
-                return old != .completed && activity.phase == .completed && (activity.lastEventAt ?? .distantPast) >= completedAfter
-            }.map(\.id)
-            if !justCompleted.isEmpty { completionSequence += 1 }
-            var fresh = freshFinished
-            for id in justCompleted { fresh[id] = snapshot.observedAt }
-            // 取消关注、又开始跑、或完成超过 10 分钟的不再算“刚完成”。
-            fresh = fresh.filter { id, at in
-                preferences.selectedIDs.contains(id) && snapshot.observedAt.timeIntervalSince(at) < Self.freshWindow &&
-                    graph.roots.first(where: { $0.id == id }).map { graph.activitySource(for: $0).activity.phase == .completed } == true
-            }
-            if fresh != freshFinished { freshFinished = fresh; needsLayout = true }
         }
-        if needsLayout { onChange?() }
+    }
+    private func reconcileCompletions(_ next: inout MonitorPreferences, now: Date) {
+        // 只对新提醒检查事件是否足够新，防止启动后读完压缩历史时补报。已记录的提醒不计时过期。
+        let completedAfter = lastRefresh.map { $0.addingTimeInterval(-120) } ?? .distantFuture
+        var unseen = next.unseenFinishedAt ?? [:]
+        var justCompleted = false
+        for task in graph.roots where next.selectedIDs.contains(task.id) {
+            let id = task.id, activity = graph.activitySource(for: task).activity
+            let previous = observations[id]
+            switch activity.phase {
+            case .completed:
+                observations[id] = .completed(max(now, activity.startedAt ?? now))
+                guard let at = activity.lastEventAt else { continue }
+                // 两次读取之间也可能跑完一轮，须有明确的新开始，不能凭尾部更新重复报完成。
+                let prior: Date? = if case .completed(let date) = previous { date } else { unseen[id] }
+                if let prior {
+                    guard let start = activity.startedAt, start > prior, start <= at else { continue }
+                    if unseen[id] != nil { unseen[id] = at }
+                }
+                guard previous != nil, at >= completedAfter else { continue }
+                unseen[id] = now
+                justCompleted = true
+            case .running, .waiting, .failed, .stopped:
+                observations[id] = .watching
+                unseen[id] = nil
+            case .unknown, .idle:
+                // 暂时缺少证据不等于已看，恢复后沿用原时间。
+                if previous == nil { observations[id] = .watching }
+            }
+        }
+        unseen = unseen.filter { next.selectedIDs.contains($0.key) }
+        next.unseenFinishedAt = unseen.isEmpty ? nil : unseen
+        if justCompleted { completionSequence += 1 }
     }
     /// 关闭或未安装时没有 Claude Code 任务；演示模式用合成任务，不读本机数据。
     private func readClaudeTasks() async -> [CodexTask] {
@@ -634,6 +668,7 @@ import CodexTopCore
             cancelFastRefresh(); rolloutChanges?.stop()
             preferences.codexHome = url.path; preferences.initialized = false
             preferences.selectedIDs.removeAll(); preferences.excludedIDs.removeAll()
+            preferences.unseenFinishedAt = nil
             preferences.automaticallyRemovedIDs = []; preferences.retentionProtectedIDs = []
             source = LocalCodexSource(root: url, compressedCacheURL: compressedCacheURL); tasks = []; graph = TaskGraph(tasks: []); quota = nil
             resetUsageSource()

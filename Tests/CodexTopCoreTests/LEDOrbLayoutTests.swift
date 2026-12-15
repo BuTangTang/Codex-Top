@@ -19,6 +19,15 @@ final class LEDOrbLayoutTests: XCTestCase {
         XCTAssertEqual(LEDOrbLayout.groups(running: 120, waiting: 0, failed: 0, allDone: false, unknown: false).map(\.text), ["99+"])
     }
 
+    func testUnseenResultsStayVisibleAlongsideUnknownAndInsteadOfSleep() {
+        for sleeping in [false, true] {
+            let groups = LEDOrbLayout.groups(running: 0, waiting: 0, failed: 0, fresh: 2, allDone: true, sleeping: sleeping, unknown: false)
+            XCTAssertEqual(groups, [.init(text: "2", tone: .done)])
+        }
+        let partial = LEDOrbLayout.groups(running: 0, waiting: 0, failed: 0, fresh: 1, allDone: false, unknown: true)
+        XCTAssertEqual(partial, [.init(text: "?", tone: .idle), .init(text: "1", tone: .done)])
+    }
+
     func testEverythingSitsOnWholePoints() {
         for value in [layout(running: 3), layout(running: 12, waiting: 10, failed: 3), layout(running: 120, waiting: 1)] {
             let rects = value.dots.map(\.rect) + value.dividers + value.ring

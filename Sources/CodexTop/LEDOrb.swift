@@ -81,13 +81,14 @@ final class LEDOrbView: NSView {
         // 从一个数变成两个、三个（或反过来）时做过渡；第一次出现、看不见或减少动态效果时直接换。
         let transition = groups != self.groups && !self.groups.isEmpty && animating && window != nil
         // D-91：刚变成全部完成时放一遍充电式庆祝。
-        let celebrate = transition && ring == .done && mode != .done
+        let newCompletion = self.completions.map { completions > $0 } ?? false
+        let celebrate = transition && ring == .done && mode != .done && newCompletion
         // D-92：失败、等你的个数变多或刚做完一个（没到全部完成），蓝灯原地变色跑 2 圈。
         var event: NSColor?
         if transition, ring != .done {
             if Self.count(.failed, in: groups) > Self.count(.failed, in: self.groups) { event = Self.toneColor(.failed, dark: dark) }
             else if Self.count(.waiting, in: groups) > Self.count(.waiting, in: self.groups) { event = Self.toneColor(.waiting, dark: dark) }
-            else if let old = self.completions, completions > old { event = Self.toneColor(.done, dark: dark) }
+            else if newCompletion { event = Self.toneColor(.done, dark: dark) }
         }
         self.groups = groups; mode = ring; self.dark = dark; self.animating = animating; self.completions = completions
         withoutActions {
@@ -164,7 +165,7 @@ final class LEDOrbView: NSView {
                 dividers.add(fade, forKey: "codexTop.ledDividers")
             }
             groupX = newX.mapValues { $0 }; dividerCount = layout.dividers.count
-            // 外圈平时都是暗灯；全部完成的庆祝结束后也退回暗灯，只留中间的 OK。
+            // 外圈平时都是暗灯，全部完成的庆祝结束后也退回暗灯。
             faint.path = path(layout.dots.filter { !$0.lit }.map(\.rect) + layout.ring)
             faint.fillColor = faintColor.withAlphaComponent(0.07).cgColor
             dividers.path = { let path = CGMutablePath(); layout.dividers.forEach { path.addRect($0) }; return path }()

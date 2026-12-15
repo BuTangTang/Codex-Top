@@ -6,6 +6,13 @@ import Foundation
 final class DeviceAPITests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testUnseenResultAgeAcrossHoursAndDays() {
+        for (minutes, age) in [(0, "刚刚"), (59, "59 分钟前"), (60, "1 小时前"), (1439, "23 小时前"), (1440, "1 天前"), (11520, "8 天前")] {
+            let at = now.addingTimeInterval(-Double(minutes) * 60)
+            XCTAssertEqual(TaskStatusText.finished(at: at, now: now), "本轮执行已结束 · \(age)")
+        }
+    }
+
     private func json(_ data: Data) throws -> [String: Any] {
         try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     }

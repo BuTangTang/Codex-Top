@@ -617,9 +617,13 @@ LocalCodexSource.snapshot 先构造数据库任务元数据和父子图，再确
 
 ## D-91 刚完成与全部完成（2026-11-09）
 
-`TaskStore.refresh` 在原来累加 `completionSequence` 的地方取出本轮刚完成的根任务编号，写入 `freshFinished`（编号 → 完成时间）并加入 `unseenFinished`；每轮按“仍关注、仍是已完成、未满 600 秒”过滤，`unseenFinished` 只保留仍在 `freshFinished` 里的。`freshTasks` 按完成时间倒序，`finished` 去掉这些任务；`openTask` 先 `markFinishedSeen`，另有 `markAllFinishedSeen`、`acknowledgeFinishedOnOrb`（MonitorView 在内容可见且有未看时调用）。窗口高度把刚完成的行按 `expandedRow` 计并加 28 点段头。
+2026-12-15 更新。应用在自己的偏好文件中用可选的 `unseenFinishedAt` 保存未读根任务编号与发现时间，旧文件缺少该字段时按空集合处理。D-74 自动移出跳过有未读标记的任务，用户取消关注时同步移除标记。更换 Codex 数据目录或重置偏好会清空标记。不写入来源的任务记录。
 
-`LEDOrbLayout.groups` 增加 `fresh`（绿色、排最后）与 `sleeping`；全部完成显示 “OK”（新增 O、K 字形，宽 49），休眠显示 “Zz”（Z、z 字形，同宽）。`LEDOrbView.RingMode` 增加 `.flash`；进入 `.done` 且在过渡中时 `sweep(full: true)`：每个外圈位置一个临时 `CALayer`，3 秒透明度关键帧（充满 0～1 秒、闪两下 1.0～1.4 秒、按序退回 1.45～3 秒，时间相撞的点跳过以保证严格递增），播完移除；同时 OK 的逐列显露延后 1.3 秒、用 0.5 秒。`.flash` 用 1.2 秒的简短版。Zz 时绿色字形层透明度往返呼吸。`LEDOrbContent` 用 `.task(id: allDone)` 等 300 秒置 `sleeping`。
+`TaskStore.reconcileCompletions` 按根任务聚合状态判断。首次读到已完成的历史只建立基线。正常刷新发现新完成时沿用上次刷新前 120 秒的容差，容差只用于识别新事件。已完成的任务在两次采样间再次完成，须有晚于上次确认的本轮开始记录。运行、待处理、失败、停止解除上一轮提醒。短暂未知或未读到记录时保留标记，避免恢复时把已看结果重新提醒。
+
+`freshFinished` 从标记中筛出本轮能确认已完成的关注根任务。任务图、关注集合或未读标记变化时更新缓存。面板按提醒时间倒序排列，设备接口复用相同分组。点开任务或标记已看会立即保存变更。“全部已看”仅清除当前可确认的分组。未读行用 `expandedRow` 高度，段头另加 28 点。
+
+`LEDOrbLayout.groups` 在全部完成时优先显示绿色数量，清零后才显示 OK 并开始 300 秒休眠倒计时。暂停和初次读取显示问号。若仅部分任务未知，仍可在问号旁显示已核实的未读数。首次刷新结束后按实际数字定宽，暂停和恢复也同步调整。只有 `completionSequence` 新增时才触发本轮完成动画，恢复原有提醒不重播。
 
 
 ## D-92 外圈过渡（2026-11-09）

@@ -161,19 +161,20 @@ struct LEDOrbContent: View {
     var hovered: Bool
     var visible: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 全部完成 5 分钟还没有新任务，就从 OK 换成休眠 Zz（D-91）。
+    /// 全部完成且全部已看 5 分钟后，从 OK 换成休眠 Zz（D-91）。
     @State private var sleeping = false
     static let sleepAfter: Duration = .seconds(300)
     var body: some View {
         let groups = store.ledGroups(sleeping: sleeping)
         let allDone = groups.count == 1 && groups.first?.tone == .done
+        let canSleep = allDone && store.freshFinished.isEmpty
         let ring: LEDOrbView.RingMode = allDone ? .done : groups.first?.tone == .running ? .running : .idle
         LEDOrb(groups: groups, ring: ring, completions: store.completionSequence, dark: store.theme.colorScheme == .dark, hovered: hovered,
                animating: visible && !reduceMotion)
             .frame(width: LEDOrbLayout.layout(groups).width, height: LEDOrbLayout.height)
-            .task(id: allDone) {
+            .task(id: canSleep) {
                 sleeping = false
-                guard allDone else { return }
+                guard canSleep else { return }
                 try? await Task.sleep(for: Self.sleepAfter)
                 guard !Task.isCancelled else { return }
                 sleeping = true
@@ -187,7 +188,7 @@ extension TaskStore {
     func ledGroups(sleeping: Bool = false) -> [LEDOrbLayout.Group] {
         let summary = statusSummary
         return LEDOrbLayout.groups(running: summary.running, waiting: summary.waiting, failed: summary.failed,
-                            fresh: freshFinished.count,
+                            fresh: paused || loading ? 0 : freshFinished.count,
                             allDone: summary.phase == .completed && summary.running == 0, sleeping: sleeping,
                             unknown: paused || loading || summary.phase == .unknown)
     }

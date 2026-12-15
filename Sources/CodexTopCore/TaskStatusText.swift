@@ -2,10 +2,16 @@ import Foundation
 
 /// 任务行第二行的文字。面板和设备读取接口（REQ-005）共用这一处，两边一字不差。
 public enum TaskStatusText {
-    /// “刚完成”一段：本轮执行已结束 · 刚刚／N 分钟前。
+    /// 未读结果可以跨天保留，面板和设备共用同一套相对时间。
     public static func finished(at finishedAt: Date, now: Date) -> String {
         let minutes = Int(now.timeIntervalSince(finishedAt)) / 60
-        return "本轮执行已结束 · \(minutes < 1 ? "刚刚" : "\(minutes) 分钟前")"
+        let age = switch minutes {
+        case ..<1: "刚刚"
+        case 1..<60: "\(minutes) 分钟前"
+        case 60..<1440: "\(minutes / 60) 小时前"
+        default: "\(minutes / 1440) 天前"
+        }
+        return "本轮执行已结束 · \(age)"
     }
     /// “· N 个子任务”，没有子任务时不写。
     public static func children(_ count: Int) -> String? { count > 0 ? "· \(count) 个子任务" : nil }
