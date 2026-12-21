@@ -39,6 +39,36 @@ enum UsageText {
     }
 }
 
+/// 两种来源在底栏使用相同的 10 格剩余额度条。
+struct QuotaMeter: View {
+    let window: QuotaWindow
+    let date: Date
+    let scheme: ColorScheme
+    let origin: TaskOrigin
+    let compact: Bool
+
+    var body: some View {
+        let dark = scheme == .dark
+        let tint = origin == .claudeCode ? UsageCardText.orange(dark: dark) : Palette.secondary(scheme)
+        HStack(spacing: compact ? 4 : 6) {
+            Text(window.minutes == 10080 ? "本周" : UsageText.window(window.minutes))
+                .foregroundStyle(Palette.secondary(scheme))
+            if !UsageText.expired(window, at: date) {
+                let lit = Int((Double(window.remainingPercent) / 10).rounded())
+                HStack(spacing: compact ? 1 : 2) {
+                    ForEach(0..<10, id: \.self) { index in
+                        RoundedRectangle(cornerRadius: 1)
+                            .fill(index < lit ? tint : Color(dark ? .white : .black).opacity(0.08))
+                            .frame(width: compact ? 3 : 4, height: 8)
+                    }
+                }
+            }
+            Text(UsageText.remaining(window, at: date)).monospaced()
+                .foregroundStyle(origin == .claudeCode ? tint : Palette.primary(scheme))
+        }.fixedSize()
+    }
+}
+
 struct UsageSummaryButton: View {
     @ObservedObject var store: TaskStore
     var pill: Namespace.ID
@@ -54,7 +84,7 @@ struct UsageSummaryButton: View {
                 .font(PanelFonts.readable(14, scale: store.uiScale, weight: .medium, compact: compactTypography))
                 .foregroundStyle(Palette.primary(store.theme.colorScheme))
                 .lineLimit(1)
-                .padding(.horizontal, 6).frame(height: 26)
+                .padding(.horizontal, store.showsClaudeUsage ? 4 : 6).frame(height: 26)
                 .background { UsagePill(open: store.openUsageCard == .codex, dark: store.theme.colorScheme == .dark, namespace: pill) }
                 .contentShape(Rectangle())
             }
@@ -71,13 +101,15 @@ struct UsageSummaryButton: View {
         }
     }
     private func summary(at date: Date, abbreviated: Bool) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: store.showsClaudeUsage ? 4 : 6) {
             // 有 Claude Code 任务时写明这是 Codex 的额度（R-22）。
             // 旁边有 CC 用量时用 CX 小标，和任务行的来源标记一致（2026-11-10）。
             if store.showsClaudeUsage { SourceMark(origin: .codex, scale: store.uiScale) }
             else if store.hasClaudeTasks { Text("Codex").foregroundStyle(Palette.secondary(store.theme.colorScheme)) }
             if let quota = store.quota {
-                if abbreviated { Text(UsageText.summary(quota, at: date, abbreviated: true)).monospacedDigit() }
+                if abbreviated {
+                    Text(UsageText.windows(quota).prefix(2).map { "\(UsageText.window($0.minutes)) \(UsageText.remaining($0, at: date))" }.joined(separator: " · ")).monospacedDigit()
+                }
                 else { bars(quota, at: date) }
                 if UsageText.historical(quota, at: date) || store.quotaWarning != nil {
                     Image(systemName: "clock").foregroundStyle(TaskPhase.waiting.tint(store.theme.colorScheme))
@@ -87,26 +119,10 @@ struct UsageSummaryButton: View {
             }
         }.fixedSize()
     }
-    /// D-90：每个额度窗口一条 10 格点阵条（亮几格 = 剩余几成）加等宽百分比；已过重置时间的只写“待更新”。
     private func bars(_ quota: QuotaSnapshot, at date: Date) -> some View {
-        let dark = store.theme.colorScheme == .dark
-        return HStack(spacing: 10) {
+        HStack(spacing: 10) {
             ForEach(Array(UsageText.windows(quota).prefix(2)), id: \.minutes) { window in
-                HStack(spacing: 6) {
-                    Text(window.minutes == 10080 ? "本周" : UsageText.window(window.minutes))
-                        .foregroundStyle(Palette.secondary(store.theme.colorScheme))
-                    if !UsageText.expired(window, at: date) {
-                        let lit = Int((Double(min(100, max(0, window.remainingPercent))) / 10).rounded())
-                        HStack(spacing: 2) {
-                            ForEach(0..<10, id: \.self) { index in
-                                RoundedRectangle(cornerRadius: 1)
-                                    .fill(index < lit ? Palette.secondary(store.theme.colorScheme) : Color(dark ? .white : .black).opacity(0.08))
-                                    .frame(width: 4, height: 8)
-                            }
-                        }
-                    }
-                    Text(UsageText.remaining(window, at: date)).monospaced()
-                }
+                QuotaMeter(window: window, date: date, scheme: store.theme.colorScheme, origin: .codex, compact: store.showsClaudeUsage)
             }
         }
     }

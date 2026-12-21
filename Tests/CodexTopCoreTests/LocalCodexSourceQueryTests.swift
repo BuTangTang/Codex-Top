@@ -6,6 +6,169 @@ final class LocalCodexSourceQueryTests: XCTestCase {
     private let now = Date(timeIntervalSince1970: 1_800_000_000)
     private let schema = "CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,rollout_path TEXT,created_at INTEGER,updated_at INTEGER,archived INTEGER)"
 
+    /// 附属会话初始记录只含来源、设置和复制的输入，时间可在过期阈值之前。
+    private func attachmentSetup(parent: String = "root", padding: Int = 0) throws -> Data {
+        let header = try JSONSerialization.data(withJSONObject: [
+            "type": "session_meta", "payload": ["attached_thread": true, "forked_from_id": parent] as [String: Any]
+        ] as [String: Any]) + Data([10])
+        let date = now.addingTimeInterval(-1_000)
+        let settings = try rolloutRecord("thread_settings_applied", at: date, extra: [:])
+        let input = try rolloutRecord("message", at: date, kind: "response_item",
+                                      extra: ["role": "user", "padding": String(repeating: "x", count: padding)])
+        return header + settings + input
+    }
+
+    private func attachedFixture() throws -> URL {
+        let root = try fixture()
+        try execute(root, schema + "; ALTER TABLE threads ADD COLUMN attached_thread_parent_id TEXT")
+        try execute(root, "INSERT INTO threads VALUES(?,?,?,?,1,2,0,NULL)", ["root", "同名", "/fixture", root.appendingPathComponent("rollout.jsonl").path])
+        let child = root.appendingPathComponent("attached.jsonl")
+        try attachmentSetup().write(to: child)
+        try execute(root, "INSERT INTO threads VALUES(?,?,?,?,1,1800000000,0,'root')", ["attached", "同名", "/fixture", child.path])
+        return root
+    }
+
+    /// 旧版超时的副本不占行、不计入子任务、不阻止已结束主任务按天清理。
+    func testAttachedSetupDoesNotCountOrProtectAnExpiredRoot() async throws {
+        let root = try attachedFixture()
+        let old = now.addingTimeInterval(-10 * 86_400)
+        try rolloutRecord("task_complete", at: old, extra: [:]).write(to: root.appendingPathComponent("rollout.jsonl"))
+        let source = LocalCodexSource(root: root)
+        let snapshot = try await source.snapshot(now: now, recoverTimingFor: ["root", "attached"])
+        let graph = TaskGraph(tasks: snapshot.tasks)
+        XCTAssertEqual(graph.roots.map(\.id), ["root"])
+        XCTAssertEqual(graph.rootIDs["attached"], "root")
+        XCTAssertNil(graph.children["root"])
+        XCTAssertEqual(graph.activity(for: try XCTUnwrap(graph.roots.first)).phase, .completed)
+        let child = try XCTUnwrap(snapshot.tasks.first { $0.id == "attached" })
+        XCTAssertEqual(child.activity.phase, .idle)
+        XCTAssertNil(child.activity.lastEventAt)
+        XCTAssertNil(child.activity.startedAt)
+        var preferences = MonitorPreferences()
+        preferences.initialized = true
+        preferences.selectedIDs = ["root", "attached"]
+        MonitoringPolicy.reconcile(&preferences, tasks: snapshot.tasks, now: now)
+        XCTAssertTrue(preferences.selectedIDs.isEmpty)
+        XCTAssertEqual(preferences.automaticallyRemovedIDs, ["root"])
+        XCTAssertTrue(preferences.excludedIDs.isEmpty)
+    }
+
+    /// 新近复制的输入和改名不能覆盖主任务计时，也不能把已经结束的主任务重新点亮。
+    func testAttachedInputAndRenameKeepRealRootClockAndCompletion() async throws {
+        let root = try attachedFixture()
+        let file = root.appendingPathComponent("rollout.jsonl")
+        let child = root.appendingPathComponent("attached.jsonl")
+        let start = now.addingTimeInterval(-400)
+        try rolloutRecord("task_started", at: start, extra: ["turn_id": "main"]).write(to: file)
+        let source = LocalCodexSource(root: root)
+        let first = try await source.snapshot(now: now)
+        let graph = TaskGraph(tasks: first.tasks)
+        XCTAssertEqual(graph.roots.count, 1)
+        XCTAssertEqual(graph.activity(for: try XCTUnwrap(graph.roots.first)).startedAt, start)
+        try append(rolloutRecord("task_complete", at: now, extra: ["turn_id": "main"]), to: file)
+        try append(rolloutRecord("message", at: now, kind: "response_item", extra: ["role": "user"]), to: child)
+        try append(rolloutRecord("thread_name_updated", at: now, extra: [:]), to: child)
+        let updated = try await source.snapshot(now: now)
+        let finished = TaskGraph(tasks: updated.tasks)
+        XCTAssertNil(finished.children["root"])
+        XCTAssertEqual(finished.activity(for: try XCTUnwrap(finished.roots.first)).phase, .completed)
+    }
+
+    /// 升级前就已单列且未读的完成，保留原跳转目标，查看后再归根。
+    func testUnreadAttachedCompletionKeepsItsDestinationUntilSeen() async throws {
+        let root = try attachedFixture(), source = LocalCodexSource(root: root)
+        try append(rolloutRecord("task_complete", at: now, extra: [:]), to: root.appendingPathComponent("attached.jsonl"))
+        let unread = try await source.snapshot(now: now, unseenRootIDs: ["attached"])
+        let graph = TaskGraph(tasks: unread.tasks)
+        let task = try XCTUnwrap(graph.roots.first { $0.id == "attached" })
+        XCTAssertEqual(graph.navigationTarget(for: task).id, "attached")
+        XCTAssertEqual(graph.activity(for: task).phase, .completed)
+        let seen = try await source.snapshot(now: now)
+        XCTAssertEqual(TaskGraph(tasks: seen.tasks).roots.map(\.id), ["root"])
+    }
+
+    /// 手选旧副本只能迁移给它的根，不能覆盖排除，也不能在父项归档时丢失原选择。
+    func testAttachedSelectionMigratesOnlyToAnAvailableNonexcludedRoot() async throws {
+        let root = try attachedFixture()
+        let source = LocalCodexSource(root: root)
+        let snapshot = try await source.snapshot(now: now)
+        var original = MonitorPreferences()
+        original.initialized = true
+        original.autoMonitor = false
+        MonitoringPolicy.applySelection(["attached"], original: [], preferences: &original)
+        var manual = original
+        MonitoringPolicy.reconcile(&manual, tasks: snapshot.tasks, now: now)
+        XCTAssertEqual(manual.selectedIDs, ["root"])
+        XCTAssertEqual(manual.retentionProtectedIDs, ["root"])
+        var excluded = original
+        excluded.excludedIDs = ["root"]
+        MonitoringPolicy.reconcile(&excluded, tasks: snapshot.tasks, now: now)
+        XCTAssertFalse(excluded.selectedIDs.contains("root"))
+        XCTAssertEqual(excluded.excludedIDs, ["root"])
+        try execute(root, "UPDATE threads SET archived=1 WHERE id='root'")
+        let missing = try await source.snapshot(now: now)
+        XCTAssertEqual(TaskGraph(tasks: missing.tasks).roots.map(\.id), ["attached"])
+        MonitoringPolicy.reconcile(&original, tasks: missing.tasks, now: now)
+        XCTAssertEqual(original.selectedIDs, ["attached"])
+    }
+
+    /// 本机真正开始、待答和中止后，沿用子任务的计时、跳转与状态规则。
+    func testAttachedExecutionAndWaitUseTheRealTurn() async throws {
+        let root = try attachedFixture(), file = root.appendingPathComponent("attached.jsonl")
+        let source = LocalCodexSource(root: root)
+        let initial = try await source.snapshot(now: now)
+        let main = try XCTUnwrap(initial.tasks.first { $0.id == "root" })
+        try append(rolloutRecord("task_started", at: now, extra: ["turn_id": "one"]), to: file)
+        let active = try await source.snapshot(now: now)
+        let graph = TaskGraph(tasks: active.tasks)
+        XCTAssertEqual(graph.children["root"]?.map(\.id), ["attached"])
+        XCTAssertEqual(graph.activity(for: main).startedAt, now)
+        XCTAssertEqual(graph.activity(for: main).phase, .running)
+        try append(rolloutRecord("request_user_input", at: now, extra: [:]), to: file)
+        let waiting = try await source.snapshot(now: now)
+        let pending = TaskGraph(tasks: waiting.tasks)
+        XCTAssertEqual(pending.activity(for: main).phase, .waiting)
+        XCTAssertEqual(pending.navigationTarget(for: main).id, "attached")
+        try append(rolloutRecord("turn_aborted", at: now, extra: ["turn_id": "one"]), to: file)
+        let stopped = try await source.snapshot(now: now)
+        XCTAssertEqual(TaskGraph(tasks: stopped.tasks).children["root"]?.first?.activity.phase, .stopped)
+    }
+
+    /// 同名、单独的文件标记或冲突的父编号不能屏蔽真实输入，派生边优先。
+    func testAttachedSetupRequiresMatchingDatabaseAndFileAndRespectsSpawn() async throws {
+        let root = try attachedFixture(), file = root.appendingPathComponent("attached.jsonl")
+        let source = LocalCodexSource(root: root)
+        try execute(root, "INSERT INTO threads VALUES('separate','同名','/fixture',?,1,2,0,NULL)", [file.path])
+        let initial = try await source.snapshot(now: now.addingTimeInterval(-1_000))
+        XCTAssertEqual(Set(TaskGraph(tasks: initial.tasks).roots.map(\.id)), ["root", "separate"])
+        XCTAssertEqual(initial.tasks.first { $0.id == "separate" }?.activity.phase, .running)
+        try execute(root, "UPDATE threads SET attached_thread_parent_id='separate' WHERE id='attached'")
+        let mismatch = try await source.snapshot(now: now.addingTimeInterval(-1_000))
+        XCTAssertEqual(mismatch.tasks.first { $0.id == "attached" }?.activity.phase, .running)
+        try execute(root, "CREATE TABLE thread_spawn_edges(parent_thread_id TEXT,child_thread_id TEXT); INSERT INTO thread_spawn_edges VALUES('root','attached')")
+        let spawn = try await source.snapshot(now: now.addingTimeInterval(-1_000))
+        XCTAssertEqual(TaskGraph(tasks: spawn.tasks).children["root"]?.first?.activity.phase, .running)
+    }
+
+    /// 冷启跨预算读到文件末尾后才确信只有初始化。未写完的下一条记录保留未知。
+    func testAttachedColdReadAndIncompleteRecordDoNotInventActivity() async throws {
+        let root = try attachedFixture(), file = root.appendingPathComponent("attached.jsonl")
+        let padding = try rolloutRecord("thread_settings_applied", at: now, extra: ["padding": String(repeating: "x", count: 40_000)])
+        try (attachmentSetup(padding: 40_000) + padding).write(to: file)
+        let source = LocalCodexSource(root: root)
+        let initial = try await source.snapshot(now: now, recoverTimingFor: ["root"])
+        XCTAssertEqual(initial.tasks.first { $0.id == "attached" }?.activity.phase, .unknown)
+        let complete = try await source.snapshot(now: now, recoverTimingFor: ["root"])
+        XCTAssertNil(TaskGraph(tasks: complete.tasks).children["root"])
+        let event = try rolloutRecord("turn_aborted", at: now, extra: [:])
+        try append(Data(event.dropLast()), to: file)
+        let partial = try await source.snapshot(now: now, recoverTimingFor: ["root"])
+        XCTAssertEqual(partial.tasks.first { $0.id == "attached" }?.activity.phase, .unknown)
+        try append(Data([10]), to: file)
+        let final = try await source.snapshot(now: now, recoverTimingFor: ["root"])
+        XCTAssertEqual(TaskGraph(tasks: final.tasks).children["root"]?.first?.activity.phase, .stopped)
+    }
+
     /// 旧版自动关注的纯同步副本仍可手选；同标题的本机任务、手选及后来真实续聊分别按原规则监控。
     func testAutomaticTeamChatCopiesStaySelectableWithoutAutomaticMonitoring() async throws {
         let root = try fixture()

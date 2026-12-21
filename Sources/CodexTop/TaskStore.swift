@@ -16,6 +16,10 @@ import CodexTopCore
                 observations = observations.filter { preferences.selectedIDs.contains($0.key) }
             }
             if preferences.unseenFinishedAt != oldValue.unseenFinishedAt { freshFinishedCache = nil }
+            if preferences.claudeHome != oldValue.claudeHome || preferences.resolvedClaudeEnabled != oldValue.resolvedClaudeEnabled {
+                publishClaudeQuota(nil)
+                refreshClaudeQuota()
+            }
         }
     }
     @Published private(set) var tasks: [CodexTask] = []
@@ -76,6 +80,19 @@ import CodexTopCore
     private var usageCounter: (root: URL, counter: ClaudeUsageCounter)?
     /// 本机 Claude Code 近 7 天的 token 用量；没开 Claude Code 监控时为 nil。
     @Published private(set) var claudeUsage: ClaudeUsageSummary?
+    /// 面板和设备共用同一次订阅采样。请求到达时还要核对时效，不能等下一轮才撤下已重置的百分比。
+    private let claudeQuotaReader: ClaudeQuotaReader?
+    private var claudeQuotaRequest: Task<Void, Never>?
+    private var claudeExpiry: Task<Void, Never>?
+    @Published private(set) var claudePlanSnapshot: QuotaSnapshot?
+    func claudeQuota(at date: Date) -> QuotaSnapshot? {
+        guard preferences.resolvedClaudeEnabled else { return nil }
+        return ClaudeQuotaReader.current(claudePlanSnapshot, now: date)
+    }
+    /// 两张卡共用行高，切换来源时不跳动。
+    var quotaRowCount: Int {
+        max(1, min(2, max(quota?.windows.count ?? 0, claudePlanSnapshot?.windows.count ?? 0)))
+    }
     /// 本机 Codex 近 7 天的 token 用量（演示模式为 nil）。
     @Published private(set) var codexUsage: CodexUsageSummary?
     /// 底栏上方展开的是哪一张用量卡片；同时只开一张。
@@ -108,12 +125,17 @@ import CodexTopCore
     private var appearanceObservation: NSKeyValueObservation?
     private let stateFolder: URL
 
+    /// 将真实数据目录和演示、独立验收目录分开，避免交叉读取。
     init(stateDirectory: URL? = nil) {
         demo = CommandLine.arguments.contains("--demo") || Bundle.main.object(forInfoDictionaryKey: "CodexTopDemo") as? Bool == true
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Codex Top")
         let isolatedState = stateDirectory ?? ProcessInfo.processInfo.environment["CODEX_TOP_STATE_DIR"].map { URL(fileURLWithPath: $0) }
         let stateFolder = isolatedState ?? (demo ? base.appendingPathComponent("Demo") : base)
         self.stateFolder = stateFolder
+        // 隔离运行和演示模式不访问真实桌面版数据。
+        claudeQuotaReader = isolatedState == nil && !demo
+            ? ClaudeQuotaReader(directory: base.deletingLastPathComponent().appendingPathComponent("Claude", isDirectory: true))
+            : nil
         defaultClaudeRoot = isolatedState.map { $0.appendingPathComponent("claude", isDirectory: true) } ?? ClaudeCodeSource.defaultRoot
         compressedCacheURL = stateFolder.appendingPathComponent("compressed-status-cache.json")
         file = PreferencesFile(url: stateFolder.appendingPathComponent("preferences.json"))
@@ -257,8 +279,12 @@ import CodexTopCore
             }
         }
     }
+    /// 停止任务与额度刷新，清空本轮订阅快照。
     func stop() {
         stopping = true
+        claudeQuotaRequest?.cancel(); claudeQuotaRequest = nil
+        claudeExpiry?.cancel(); claudeExpiry = nil
+        claudePlanSnapshot = nil
         appearanceObservation = nil
         cancelFastRefresh()
         rolloutChanges?.stop(); rolloutChanges = nil
@@ -274,6 +300,7 @@ import CodexTopCore
         let requests = Array(ownedUsageRequests.values)
         for request in requests { await request.value }
     }
+    /// 两家额度共用一分钟刷新节奏；Claude 本机快照独立于 Codex 请求的成败。
     private func startUsageLoop() {
         guard !demo, usageLoop == nil else { return }
         usageLoop = Task { [weak self] in
@@ -283,8 +310,45 @@ import CodexTopCore
             }
         }
     }
+    /// 自定义数据源、关闭监控和独立验收不访问桌面版。切换来源时取消上一轮，避免旧组织结果回写。
+    func refreshClaudeQuota() {
+        claudeQuotaRequest?.cancel()
+        guard !stopping, let reader = claudeQuotaReader, preferences.resolvedClaudeEnabled,
+              claudeRootURL.standardizedFileURL == FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".claude", isDirectory: true).standardizedFileURL else {
+            publishClaudeQuota(nil)
+            return
+        }
+        claudeQuotaRequest = Task { [weak self] in
+            let snapshot = await reader.snapshot()
+            guard !Task.isCancelled, let self, !self.stopping else { return }
+            self.publishClaudeQuota(snapshot)
+        }
+    }
+
+    /// 数值相同不重发；聚合行数有变化时才通知已展开的 AppKit 窗口重新计算高度。
+    func publishClaudeQuota(_ snapshot: QuotaSnapshot?) {
+        let now = Date()
+        let next = !stopping && preferences.resolvedClaudeEnabled ? ClaudeQuotaReader.current(snapshot, now: now) : nil
+        guard claudePlanSnapshot != next else { return }
+        let rows = quotaRowCount
+        claudePlanSnapshot = next
+        if rows != quotaRowCount, openUsageCard != nil { onChange?() }
+        claudeExpiry?.cancel()
+        guard let next else { return }
+        let deadline = min(next.observedAt.addingTimeInterval(ClaudeQuotaReader.lifetime),
+                           next.windows.compactMap(\.resetsAt).min() ?? .distantFuture)
+        claudeExpiry = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(deadline.timeIntervalSince(now))) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.publishClaudeQuota(next)
+        }
+    }
+
     func refreshQuota(force: Bool = false) {
-        guard !demo, !stopping, usageRequest == nil else { return }
+        guard !demo, !stopping else { return }
+        refreshClaudeQuota()
+        guard usageRequest == nil else { return }
         let generation = sourceGeneration, requestID = UUID(), client = usageClient
         usageRequestID = requestID; quotaRefreshing = true
         usageRequest = Task { [weak self] in
@@ -324,7 +388,10 @@ import CodexTopCore
     /// 额度内容没有变化时不重复通知整个监控界面。
     private func updateQuota() {
         let next = demo ? historicalQuota : accountQuota
-        if quota != next { quota = next }
+        guard quota != next else { return }
+        let rows = quotaRowCount
+        quota = next
+        if rows != quotaRowCount, openUsageCard != nil { onChange?() }
     }
     private func updateRolloutWatches() {
         guard !demo, !paused, !stopping else { rolloutChanges?.stop(); return }
@@ -385,7 +452,9 @@ import CodexTopCore
             guard !stopping, generation == sourceGeneration else { return }
             let codexSnapshot: SourceSnapshot
             do {
-                codexSnapshot = demo ? DemoTasks.snapshot(phase: demoPhase) : try await source.snapshot(now: now, recoverTimingFor: preferences.selectedIDs, monitoredRootIDs: preferences.selectedIDs)
+                codexSnapshot = demo ? DemoTasks.snapshot(phase: demoPhase) : try await source.snapshot(
+                    now: now, recoverTimingFor: preferences.selectedIDs, monitoredRootIDs: preferences.selectedIDs,
+                    unseenRootIDs: preferences.unseenFinishedAt.map { Set($0.keys) } ?? [])
             } catch {
                 guard !stopping, generation == sourceGeneration else { return }
                 if sourceWarning != error.localizedDescription { sourceWarning = error.localizedDescription; needsLayout = true }
@@ -478,8 +547,8 @@ import CodexTopCore
         }
         return tasks
     }
-    /// 底栏右边有 Claude 任务时显示 CC 今天的用量；点开在面板里展开用量卡片。
-    var showsClaudeUsage: Bool { !demo && claudeUsage != nil && hasClaudeTasks }
+    /// 有 Claude 任务时显示 CC 订阅额度，用量卡片另列本机 token。
+    var showsClaudeUsage: Bool { !demo && preferences.resolvedClaudeEnabled && claudeUsage != nil && hasClaudeTasks }
     /// 当前展开、而且还该显示的那张卡片。
     var openUsageCard: TaskOrigin? {
         switch usageCardOpen {

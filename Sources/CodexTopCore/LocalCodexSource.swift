@@ -145,7 +145,7 @@ public actor LocalCodexSource {
         let retainedUTF8Bytes: Int
     }
 
-    /// 主查询固定七列，只保存当轮文本值，保留 NULL 与字段缺省处理的边界。
+    /// 主查询固定八列，只保存当轮文本值，保留 NULL 与字段缺省处理的边界。
     private struct ThreadRow {
         let id: String?
         let title: String?
@@ -154,6 +154,7 @@ public actor LocalCodexSource {
         let createdAt: String?
         let updatedAt: String?
         let source: String?
+        let attachedParentID: String?
 
         /// 下一次 step 前复制 SQLite 文本，沿用 C 字符串转换，不改为数值或二进制解码。
         init(statement: OpaquePointer?) {
@@ -164,6 +165,7 @@ public actor LocalCodexSource {
             createdAt = sqlite3_column_text(statement, 4).map { String(cString: $0) }
             updatedAt = sqlite3_column_text(statement, 5).map { String(cString: $0) }
             source = sqlite3_column_text(statement, 6).map { String(cString: $0) }
+            attachedParentID = sqlite3_column_text(statement, 7).map { String(cString: $0) }
         }
     }
 
@@ -179,7 +181,8 @@ public actor LocalCodexSource {
         return FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex", isDirectory: true)
     }
     /// 先读取正式任务状态，再为关注中的待答任务核实桌面已接收的回答；辅助通道失败不影响主数据源。
-    public func snapshot(now: Date = .now, recoverTimingFor rootIDs: Set<String> = [], monitoredRootIDs: Set<String>? = nil) async throws -> SourceSnapshot {
+    public func snapshot(now: Date = .now, recoverTimingFor rootIDs: Set<String> = [], monitoredRootIDs: Set<String>? = nil,
+                         unseenRootIDs: Set<String> = []) async throws -> SourceSnapshot {
         let database = try databaseURL()
         var connection: OpaquePointer?
         guard sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
@@ -191,7 +194,8 @@ public actor LocalCodexSource {
         guard Set(["id", "title", "cwd", "rollout_path", "created_at", "updated_at", "archived"]).isSubset(of: columns) else { throw CodexSourceError.incompatibleDatabase }
         let title = columns.contains("name") ? "COALESCE(NULLIF(name,''),title)" : "title"
         let source = columns.contains("source") ? "source" : "'' AS source"
-        let rows = try queryThreadRows(connection, "SELECT id,\(title) AS title,cwd,rollout_path,created_at,updated_at,\(source) FROM threads WHERE archived=0 ORDER BY updated_at DESC")
+        let attachedParent = columns.contains("attached_thread_parent_id") ? "attached_thread_parent_id" : "NULL"
+        let rows = try queryThreadRows(connection, "SELECT id,\(title) AS title,cwd,rollout_path,created_at,updated_at,\(source),\(attachedParent) FROM threads WHERE archived=0 ORDER BY updated_at DESC")
         let tables = try query(connection, "SELECT name FROM sqlite_master WHERE type='table'")
         var parents: [String: String] = [:]
         if tables.contains(where: { $0["name"] == "thread_spawn_edges" }) {
@@ -220,6 +224,13 @@ public actor LocalCodexSource {
                                  createdAt: Date(timeIntervalSince1970: Double(row.createdAt ?? "") ?? 0),
                                  updatedAt: Date(timeIntervalSince1970: Double(row.updatedAt ?? "") ?? 0),
                                  parentID: explicitParent ?? label.parentID, rolloutURL: file)
+            // 已知的派生边优先。缺少父项时沿用任务图的孤立任务规则，不按标题推断。
+            // 旧版独立行的未读完成仍需点击原会话。查看或开始新一轮后随下一次刷新归根。
+            if task.parentID == nil, let parent = row.attachedParentID, !parent.isEmpty, parent != id,
+               !unseenRootIDs.contains(id) {
+                task.parentID = parent
+                task.isAttachedThread = true
+            }
             if !location.path.hasPrefix(rootPrefix) {
                 task.activity.detail = "记录位于数据目录之外，未读取"; failures.insert(id)
             } else {
@@ -247,12 +258,15 @@ public actor LocalCodexSource {
                 }
                 compressed.forget(id)
                 var tail = tails[id] ?? IncrementalRollout()
+                if task.isAttachedThread && !tail.readFromStart { tail = IncrementalRollout() }
+                tail.readFromStart = task.isAttachedThread
                 do {
                     bytes += try tail.refresh(url: file)
                     task.activity = tail.reducer.activity.effective(at: now)
-                    if !tail.isCaughtUp {
+                    if !tail.isCaughtUp || (task.isAttachmentSetup && !tail.hasCompleteRecords) {
                         task.activity.phase = .unknown
                         task.activity.detail = "正在同步任务活动…"
+                        task.activity.attachmentSetupParentID = nil
                         // 未读部分可能包含本机续聊，追平之前不能据此移除关注。
                         task.activity.isTeamChatImport = false
                     }
@@ -271,7 +285,10 @@ public actor LocalCodexSource {
         // 本轮仅复用不会被计时恢复改变的祖先映射，后续活动状态仍从当前 tasks 读取。
         let taskRootIDs = TaskGraph.resolveRootIDs(tasks: tasks)
         let monitored = monitoredRootIDs ?? rootIDs
-        let selectedIDs = Set(tasks.filter { monitored.contains(taskRootIDs[$0.id] ?? $0.id) }.map(\.id))
+        // 升级前可能只关注了附属会话，仍需核验它自己的压缩记录再决定是否迁移。
+        let selectedIDs = Set(tasks.filter {
+            monitored.contains(taskRootIDs[$0.id] ?? $0.id) || ($0.isAttachedThread && monitored.contains($0.id))
+        }.map(\.id))
         let compressedIDs = selectedIDs.intersection(compressedCandidates.keys)
         compressed.beginCycle(ids: compressedIDs)
         var reading = 0, limited = 0
@@ -292,10 +309,17 @@ public actor LocalCodexSource {
             }
             if let candidate = result.quota, quota == nil || candidate.observedAt > quota!.observedAt { quota = candidate }
         }
+        // 仅在记录与数据库同时确认时忽略复制的输入。归根映射保留，便于后续真正在此执行。
+        for index in tasks.indices where tasks[index].isAttachmentSetup {
+            var setup = TaskActivity(phase: .idle, detail: "附属会话已初始化，尚无执行记录")
+            setup.attachmentSetupParentID = tasks[index].parentID
+            tasks[index].activity = setup
+        }
         if !rootIDs.isEmpty {
             let candidates = tasks.indices.filter { index in
                 let task = tasks[index]
                 guard rootIDs.contains(taskRootIDs[task.id] ?? task.id), let tail = tails[task.id] else { return false }
+                if task.isAttachedThread && tail.reducer.activity.attachmentSetupParentID == task.parentID { return false }
                 return tail.reducer.activity.startedAt == nil && (tail.reducer.activity.phase == .running || tail.reducer.activity.phase == .waiting)
             }
             var remaining = 8 * 1_024 * 1_024

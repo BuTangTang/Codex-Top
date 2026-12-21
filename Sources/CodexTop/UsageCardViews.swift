@@ -2,7 +2,7 @@ import CodexTopCore
 import SwiftUI
 
 /// 2026-11-10 用户选“A 底栏 + D1 面板里展开”，随后要求 Codex 也做一张：底栏 CX、CC 两项都能点，
-/// 在底栏上方展开对应的用量卡片，同时只开一张，面板收回圆环时自动收起。数字来自本机记录里的 token 数。
+/// 在底栏上方展开对应的用量卡片，同时只开一张，面板收回圆环时自动收起。订阅额度和本机 token 分开显示。
 enum UsageCardText {
     static func tokens(_ value: Int) -> String {
         if value >= 10_000_000 { return String(format: "%.1fM", Double(value) / 1_000_000) }
@@ -11,8 +11,19 @@ enum UsageCardText {
         return "\(value)"
     }
     static func orange(dark: Bool) -> Color { dark ? Color(red: 0.94, green: 0.54, blue: 0.29) : Color(red: 0.85, green: 0.47, blue: 0.24) }
-    static func blue(dark: Bool) -> Color { Color(nsColor: LEDOrbView.blue(dark: dark)) }
-    static func tint(_ origin: TaskOrigin, dark: Bool) -> Color { origin == .codex ? blue(dark: dark) : orange(dark: dark) }
+    @MainActor static func blue(dark: Bool) -> Color { Color(nsColor: LEDOrbView.blue(dark: dark)) }
+    @MainActor static func tint(_ origin: TaskOrigin, dark: Bool) -> Color { origin == .codex ? blue(dark: dark) : orange(dark: dark) }
+    static func reset(_ window: QuotaWindow, at date: Date, calendar: Calendar = .current) -> String {
+        guard let reset = window.resetsAt, reset > date else { return window.resetsAt == nil ? "" : "等待更新" }
+        let minutes = Int(reset.timeIntervalSince(date) / 60)
+        if minutes < 60 { return "\(max(1, minutes)) 分钟后重置" }
+        if minutes < 24 * 60 { return "\(minutes / 60) 小时 \(minutes % 60) 分后重置" }
+        let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][calendar.component(.weekday, from: reset) - 1]
+        // 系统设为 12 小时制时，直接省略上下午会把 19 点误写成 07 点。
+        let time = String(format: "%02d:%02d", calendar.component(.hour, from: reset), calendar.component(.minute, from: reset))
+        return "\(weekday) \(time) 重置"
+    }
+
     static func compare(today: Int, yesterday: Int) -> String {
         guard yesterday > 0 else { return "昨天没有用量" }
         let change = Int((Double(today - yesterday) / Double(yesterday) * 100).rounded())
@@ -20,27 +31,43 @@ enum UsageCardText {
     }
 }
 
-/// 底栏右边 CC 一项：小标 + “今天 1.24M”，点一下展开或收起 Claude 用量卡片。
+/// 底栏优先显示周额度；仅有 5h 时按实际窗口标明。点开后列出全部可用窗口与本机用量。
 struct ClaudeUsageButton: View {
     @ObservedObject var store: TaskStore
     var pill: Namespace.ID
+    @Environment(\.compactMonitorTypography) private var compactTypography
     var body: some View {
-        let dark = store.theme.colorScheme == .dark, open = store.openUsageCard == .claudeCode
+        let scheme = store.theme.colorScheme, open = store.openUsageCard == .claudeCode
+        let now = Date(), quota = store.claudeQuota(at: now)
+        let details = quota.map { UsageText.details($0, at: now) }
+            ?? "暂无有效订阅额度。可在 Claude 桌面版的「设置 → 用量」刷新后，重新读取。"
+        let tokens = UsageCardText.tokens(store.claudeUsage?.today.total ?? 0)
         Button { store.toggleUsageCard(.claudeCode) } label: {
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 SourceMark(origin: .claudeCode, scale: store.uiScale)
-                Text("今天").foregroundStyle(Palette.secondary(store.theme.colorScheme))
-                Text(UsageCardText.tokens(store.claudeUsage?.today.total ?? 0))
-                    .font(.system(size: 13, weight: .bold, design: .monospaced)).foregroundStyle(UsageCardText.orange(dark: dark))
+                if let window = quota?.weekly ?? quota?.fiveHour {
+                    ViewThatFits(in: .horizontal) {
+                        QuotaMeter(window: window, date: now, scheme: scheme, origin: .claudeCode, compact: true)
+                        Text("\(UsageText.window(window.minutes)) \(UsageText.remaining(window, at: now))")
+                            .monospacedDigit().foregroundStyle(UsageCardText.orange(dark: scheme == .dark))
+                    }
+                } else {
+                    Text("额度待更新")
+                }
             }
-            .font(.system(size: 13, weight: .medium))
-            .padding(.horizontal, 6).frame(height: 26)
-            .background { UsagePill(open: open, dark: dark, namespace: pill) }
-            .fixedSize().contentShape(Rectangle())
+            .font(PanelFonts.readable(14, scale: store.uiScale, weight: .medium, compact: compactTypography))
+            .lineLimit(1)
+            .padding(.horizontal, 4).frame(height: 26)
+            .background { UsagePill(open: open, dark: scheme == .dark, namespace: pill) }
+            .contentShape(Rectangle())
         }
         .buttonStyle(QuietButtonStyle())
-        .help(open ? "收起 Claude 用量" : "查看 Claude 用量（按本机记录统计，走网关没有额度上限）")
-        .accessibilityLabel("Claude 今天用了 \(UsageCardText.tokens(store.claudeUsage?.today.total ?? 0)) token")
+        .help("Claude 订阅 · \(details)\n本机今天用了 \(tokens) token\n" + (open ? "收起 Claude 用量" : "查看 Claude 用量"))
+        .accessibilityLabel("Claude 订阅额度和用量")
+        .accessibilityValue("\(details)，本机今天用了 \(tokens) token")
+        .contextMenu {
+            Button("重新读取 Claude 额度") { store.refreshClaudeQuota() }
+        }
     }
 }
 
@@ -57,8 +84,7 @@ struct UsagePill: View {
     }
 }
 
-/// 展开的用量卡片：Codex 先列官方额度（有 5h 才列 5h），然后两种来源一样：今天、和昨天比、分段比例、近 7 天点阵柱。
-/// 会话排行不展示（2026-11-10 用户）。高度固定，面板按它预留。
+/// 展开卡片依次显示订阅额度、本机 token 及近 7 天趋势。
 struct UsageCard: View {
     @ObservedObject var store: TaskStore
     let origin: TaskOrigin
@@ -67,11 +93,8 @@ struct UsageCard: View {
     static let baseHeight: CGFloat = 260
     static let quotaRow: CGFloat = 26
 
-    /// 两张卡片一样高（2026-11-10 用户：“claude 和 codex 大小不一致”）：额度区按 Codex 的行数算，至少一行，
-    /// Claude 卡片在同样的位置写“走网关，没有额度上限”。
-    static func quotaRows(_ store: TaskStore) -> Int { max(1, min(2, store.quota.map { UsageText.windows($0).count } ?? 0)) }
     static func height(_ origin: TaskOrigin, store: TaskStore) -> CGFloat {
-        baseHeight + CGFloat(quotaRows(store)) * quotaRow + 9
+        baseHeight + CGFloat(store.quotaRowCount) * quotaRow + 9
     }
 
     var body: some View {
@@ -124,28 +147,32 @@ private struct UsageCardContent: View {
                     Button("用量网页") { store.openUsagePage() }.buttonStyle(QuietButtonStyle())
                         .font(.system(size: 12)).foregroundStyle(secondary).help("打开 Codex 官方用量网页")
                 }
+                if origin == .claudeCode {
+                    Button("重新读取") { store.refreshClaudeQuota() }.buttonStyle(QuietButtonStyle())
+                        .font(.system(size: 12)).foregroundStyle(secondary)
+                        .help("读取 Claude 桌面版保存在本机的最新订阅额度")
+                }
                 if closable {
                     Button { store.toggleUsageCard(origin) } label: {
                         Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).frame(width: 20, height: 20)
                     }.buttonStyle(QuietButtonStyle()).foregroundStyle(secondary).help("收起")
                 }
             }.frame(height: 22)
-            Group {
-                if origin == .codex, let quota = store.quota, !UsageText.windows(quota).isEmpty {
-                    TimelineView(.periodic(from: .now, by: 30)) { context in
-                        VStack(spacing: 0) {
-                            ForEach(Array(UsageText.windows(quota).prefix(2)), id: \.minutes) { window in
-                                quotaRow(window, at: context.date, tint: tint, off: off, secondary: secondary)
-                            }
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                let quota = origin == .codex ? store.quota : store.claudeQuota(at: context.date)
+                VStack(spacing: 0) {
+                    if let quota, !quota.windows.isEmpty {
+                        ForEach(Array(UsageText.windows(quota).prefix(2)), id: \.minutes) { window in
+                            quotaRow(window, at: context.date, tint: tint, off: off, secondary: secondary)
                         }
-                    }
-                } else {
-                    VStack(spacing: 0) {
-                        noteRow("额度", origin == .codex ? "暂无额度数据" : "走网关，没有额度上限", secondary: secondary)
-                        if UsageCard.quotaRows(store) > 1 { noteRow("统计", "按本机 Claude Code 记录", secondary: secondary) }
+                        if quota.windows.count < store.quotaRowCount {
+                            noteRow("更新", quota.observedAt.formatted(date: .omitted, time: .standard), secondary: secondary)
+                        }
+                    } else {
+                        noteRow("额度", origin == .codex ? "暂无额度数据" : "暂无有效订阅额度，请在 Claude 中刷新用量", secondary: secondary)
                     }
                 }
-            }.frame(height: CGFloat(UsageCard.quotaRows(store)) * UsageCard.quotaRow, alignment: .top)
+            }.frame(height: CGFloat(store.quotaRowCount) * UsageCard.quotaRow, alignment: .top)
             Rectangle().fill(off).frame(height: 1).padding(.top, 4).padding(.bottom, 4)
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(UsageCardText.tokens(model.today)).font(.system(size: 26, weight: .heavy, design: .monospaced))
@@ -210,7 +237,7 @@ private struct UsageCardContent: View {
             Text(UsageText.remaining(window, at: date)).font(.system(size: 13, weight: .bold, design: .monospaced))
                 .foregroundStyle(expired ? secondary : color).frame(width: 46, alignment: .trailing)
             Spacer(minLength: 4)
-            Text(reset(window, at: date)).font(.system(size: 12)).foregroundStyle(secondary).lineLimit(1)
+            Text(UsageCardText.reset(window, at: date)).font(.system(size: 12)).foregroundStyle(secondary).lineLimit(1)
         }.font(.system(size: 12.5)).frame(height: UsageCard.quotaRow)
     }
 
@@ -220,15 +247,6 @@ private struct UsageCardContent: View {
             Text(text)
             Spacer(minLength: 0)
         }.font(.system(size: 12.5)).foregroundStyle(secondary).frame(height: UsageCard.quotaRow)
-    }
-
-    private func reset(_ window: QuotaWindow, at date: Date) -> String {
-        guard let reset = window.resetsAt, reset > date else { return window.resetsAt == nil ? "" : "等待更新" }
-        let minutes = Int(reset.timeIntervalSince(date) / 60)
-        if minutes < 60 { return "\(max(1, minutes)) 分钟后重置" }
-        if minutes < 24 * 60 { return "\(minutes / 60) 小时 \(minutes % 60) 分后重置" }
-        let weekday = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"][Calendar.current.component(.weekday, from: reset) - 1]
-        return "\(weekday) \(reset.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))) 重置"
     }
 
     /// 70 格点阵条：有用量的每段至少 6 格，剩下的格子按占比分（缓存常占九成以上，小的几段也要看得见）。

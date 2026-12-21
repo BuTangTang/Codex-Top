@@ -55,6 +55,7 @@ public struct RolloutReducer: Sendable {
     /// 漏读、损坏或未识别的本机行会撤销“只有导入记录”的结论；后续明确本机事件仍照常归约。
     mutating func noteUninspectedRecord() {
         expectsFileHeader = false
+        activity.attachmentSetupParentID = nil
         onlyImportedRecords = false
         if activity.isTeamChatImport { activity = TaskActivity() }
     }
@@ -77,6 +78,17 @@ public struct RolloutReducer: Sendable {
             onlyImportedRecords = true
             activity = .teamChatImport
             return
+        }
+        // 附属会话创建时会复制用户输入。只为可核实的初始化前缀保留来源证据，
+        // 普通会话仍按原规则处理该输入；最终由数据源与数据库父编号交叉核对。
+        if first, kind == "session_meta", let flag = payload["attached_thread"] as? NSNumber,
+           CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue {
+            activity.attachmentSetupParentID = payload["forked_from_id"] as? String
+        } else if activity.attachmentSetupParentID != nil {
+            let type = payload["type"] as? String
+            let settings = kind == "event_msg" && (type == "thread_settings_applied" || type == "thread_name_updated")
+            let input = kind == "response_item" && type == "message" && payload["role"] as? String == "user"
+            if !settings && !input { activity.attachmentSetupParentID = nil }
         }
         if isAutomaticTeamChatCopy {
             let type = payload["type"] as? String
@@ -318,6 +330,9 @@ public struct IncrementalRollout: Sendable {
     public private(set) var offset: UInt64 = 0
     /// The cursor reached the file size sampled by the latest refresh; a partial final line still waits for its newline.
     public private(set) var isCaughtUp = false
+    var hasCompleteRecords: Bool { isCaughtUp && pending.isEmpty && !skippingLongLine }
+    /// 需核验附属来源时从头分批读取，仍受每轮字节预算限制。
+    var readFromStart = false
     private var inode: UInt64?
     private var observedSize: UInt64?
     private var modified: RolloutFileMetadata.ModificationTime?
@@ -344,7 +359,7 @@ public struct IncrementalRollout: Sendable {
         // Cold starts remain bounded. Warm reads must not skip events or discard pending questions/turn IDs.
         var prefetched = Data()
         var bytesRead = 0
-        if reset && size > UInt64(maximumRead) {
+        if reset && !readFromStart && size > UInt64(maximumRead) {
             // Qt 生成器按键顺序写紧凑 JSON，只有这种序号零前缀才需读完首行核实身份。
             let prefix = Data(#"{"ordinal":0,"#.utf8)
             prefetched = try handle.read(upToCount: prefix.count) ?? Data()
@@ -400,7 +415,7 @@ public struct IncrementalRollout: Sendable {
             }
         }
         isCaughtUp = offset >= size
-        reducer.publishImportIfComplete(isCaughtUp && pending.isEmpty && !skippingLongLine)
+        reducer.publishImportIfComplete(hasCompleteRecords)
         if reducer.activity.startedAt != nil { timingRecovery = nil }
         return bytesRead
     }

@@ -297,9 +297,9 @@ struct SettingsView: View {
                 .background(Palette.primary(scheme).opacity(scheme == .dark ? 0.03 : 0.03), in: RoundedRectangle(cornerRadius: 16))
         }
         SettingsCard {
-            SettingsRow(title: store.quota.map { "额度更新于 \($0.observedAt.formatted(date: .omitted, time: .shortened))" } ?? "还没有读到额度",
+            SettingsRow(title: store.quota.map { "Codex 额度更新于 \($0.observedAt.formatted(date: .omitted, time: .shortened))" } ?? "还没有读到 Codex 额度",
                         divider: false,
-                        help: "每 60 秒独立读取账户额度，不用发消息；切换 Codex 账号后可以点刷新。暂停任务刷新不影响额度读取。") {
+                        help: "每 60 秒读取 Codex 账户额度和 Claude 桌面版的本机订阅记录。暂停任务刷新不影响额度读取。") {
                 Button(store.quotaRefreshing ? "刷新中…" : "刷新额度") { store.refreshQuota(force: true) }
                     .disabled(store.demo || store.quotaRefreshing)
             }

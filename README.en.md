@@ -41,7 +41,7 @@ All modes share one watch list. The top-right “＋” picks tasks and “⋯�
 - With both Codex and Claude Code tasks present, each row starts with a CX or CC mark.
 - Within each section, rows are ordered by start time, newest first; new output never reorders rows, only a state change (waiting, finished) moves a task to another section.
 - Clicking a task opens it in the Codex or Claude desktop app.
-- Footer: toggle finished tasks on the left; the CX weekly limit and CC tokens used today on the right (a usage day starts at 12:00 noon local time, so late nights count toward the same day). Clicking CX or CC pulls a usage card out below the footer: limits (5-hour only when your plan has one), today's tokens vs. yesterday, input/cache/output breakdown, and a 7-day chart.
+- The footer shows remaining limits for CX and CC. CC shows the weekly limit when available, otherwise the five-hour limit. Click either mark to see all available windows, reset times, token breakdowns and a seven-day chart. Usage days start at local noon.
 
 ### Device API
 
@@ -63,7 +63,7 @@ All modes share one watch list. The top-right “＋” picks tasks and “⋯�
 - Reads `~/.codex` (or `CODEX_HOME`) and `~/.claude` (or `CLAUDE_CONFIG_DIR`) by default; both can be chosen in Settings.
 - Read-only: it does not modify Codex or Claude Code records or settings (the only exception is the hook switch you turn on yourself), uploads nothing, and does not read credential files.
 - Status comes from records written to disk, not live process state. A running task with no new activity for 15 minutes shows as unknown. Tasks running on another machine (for example, projects opened over SSH) keep their records there and are not visible.
-- Usage counts come from token numbers in local records. When Claude Code runs through a gateway there is no plan limit, so only the amount used is shown.
+- The Claude plan limits come from the desktop app’s local usage records for the active organization. If the last sample is 20 minutes old, refresh Usage in Claude Settings and reload the CC card. Local Claude Code token counts are tracked separately.
 
 ## Build locally
 

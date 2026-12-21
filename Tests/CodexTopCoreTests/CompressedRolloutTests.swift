@@ -290,6 +290,66 @@ final class CompressedRolloutTests: XCTestCase {
         XCTAssertEqual(finish(CompressedRolloutReader(cacheURL: cache), url: url).activity.phase, .failed)
     }
 
+    private var attachedHistory: Data {
+        Data(("""
+        {"type":"session_meta","payload":{"attached_thread":true,"forked_from_id":"root"}}
+        {"type":"event_msg","payload":{"type":"thread_settings_applied"}}
+        {"type":"response_item","payload":{"type":"message","role":"user"}}
+        """ + "\n").utf8)
+    }
+
+    /// 升级前只自动关注了附属项。只读取它的压缩记录，确认初始化后不把关注转移给主任务。
+    func testPreviouslySelectedCompressedAttachmentIsVerifiedWithoutItsRoot() async throws {
+        let folder = try directory(), url = folder.appendingPathComponent("attached.jsonl")
+        let main = folder.appendingPathComponent("main.jsonl")
+        try frame(attachedHistory).write(to: url.appendingPathExtension("zst"))
+        try frame(event("task_complete")).write(to: main.appendingPathExtension("zst"))
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(folder.appendingPathComponent("state_5.sqlite").path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let sql = """
+        CREATE TABLE threads(id TEXT,title TEXT,cwd TEXT,rollout_path TEXT,created_at INTEGER,updated_at INTEGER,archived INTEGER,attached_thread_parent_id TEXT);
+        INSERT INTO threads VALUES('root','root','/fixture','\(main.path)',1,2,0,NULL);
+        INSERT INTO threads VALUES('attached','root','/fixture','\(url.path)',1,2,0,'root');
+        """
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        let source = LocalCodexSource(root: folder)
+        var prefs = MonitorPreferences()
+        prefs.initialized = true
+        prefs.selectedIDs = ["attached"]
+        var snapshot = try await source.snapshot(now: now, monitoredRootIDs: prefs.selectedIDs)
+        MonitoringPolicy.reconcile(&prefs, tasks: snapshot.tasks, now: now)
+        XCTAssertEqual(prefs.selectedIDs, ["attached"])
+        for _ in 0..<20 where !prefs.selectedIDs.isEmpty {
+            try await Task.sleep(for: .milliseconds(20))
+            snapshot = try await source.snapshot(now: now, monitoredRootIDs: prefs.selectedIDs)
+            MonitoringPolicy.reconcile(&prefs, tasks: snapshot.tasks, now: now)
+        }
+        XCTAssertTrue(prefs.selectedIDs.isEmpty)
+        XCTAssertEqual(snapshot.tasks.first { $0.id == "root" }?.activity.detail, "历史记录已压缩，尚未读取")
+        XCTAssertNil(TaskGraph(tasks: snapshot.tasks).children["root"])
+    }
+
+    /// 压缩缓存保留初始化来源供数据库复核。旧版缺失该证据的运行结果要重新核验。
+    func testAttachedSetupCacheRechecksLegacyRunningAndDropsMarkerOnExecution() throws {
+        let folder = try directory(), url = folder.appendingPathComponent("attached.zst"), cache = folder.appendingPathComponent("cache.json")
+        try frame(attachedHistory).write(to: url)
+        XCTAssertEqual(finish(CompressedRolloutReader(cacheURL: cache), url: url).activity.attachmentSetupParentID, "root")
+        let restored = finish(CompressedRolloutReader(cacheURL: cache), url: url)
+        XCTAssertEqual(restored.activity.attachmentSetupParentID, "root")
+        XCTAssertEqual(restored.bytes, 0)
+        var legacy = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: cache)) as? [String: Any])
+        legacy["version"] = 2
+        try JSONSerialization.data(withJSONObject: legacy).write(to: cache)
+        let migrated = finish(CompressedRolloutReader(cacheURL: cache), url: url)
+        XCTAssertGreaterThan(migrated.bytes, 0)
+        XCTAssertEqual(migrated.activity.attachmentSetupParentID, "root")
+        try frame(attachedHistory + event("task_started")).write(to: url, options: .atomic)
+        let running = finish(CompressedRolloutReader(cacheURL: cache), url: url)
+        XCTAssertNil(running.activity.attachmentSetupParentID)
+        XCTAssertEqual(running.activity.startedAt, now)
+    }
+
     /// 压缩自动副本和普通文件共用来源规则，新版缓存重启后仍保留纯导入标记，旧版缓存强制重读。
     func testAutomaticCopyCacheMigrationAndLocalContinuation() throws {
         let folder = try directory(), url = folder.appendingPathComponent("team.zst"), cache = folder.appendingPathComponent("cache.json")

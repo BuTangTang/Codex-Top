@@ -35,6 +35,8 @@ public struct TaskActivity: Equatable, Sendable {
     public var startedAt: Date?
     public var waitingStartedAt: Date?
     public var turnID: String?
+    /// 文件首行确认的附属来源，仅在后续记录仍全部属于初始化时保留。
+    var attachmentSetupParentID: String?
     /// 已确认只有 TeamChat Hub 自动导入的历史，尚未观察到本机执行活动。
     var isTeamChatImport = false
     static let teamChatImport: TaskActivity = {
@@ -89,6 +91,9 @@ public struct CodexTask: Identifiable, Sendable, Equatable {
     public var createdAt: Date
     public var updatedAt: Date
     public var parentID: String?
+    /// 只标记数据库明确登记的附属关系，普通派生任务保留原有语义。
+    var isAttachedThread = false
+    var isAttachmentSetup: Bool { isAttachedThread && parentID != nil && activity.attachmentSetupParentID == parentID }
     public var rolloutURL: URL
     public var activity = TaskActivity()
     public init(id: String, title: String, project: String, createdAt: Date, updatedAt: Date, parentID: String? = nil, rolloutURL: URL,

@@ -428,26 +428,34 @@ final class CompressedStatusStore {
         var detail: String
         var lastEventAt: Date?
         var startedAt: Date?
+        var attachmentSetupParentID: String?
         var limited: Bool
         var isTeamChatImport: Bool
         /// 保存读取结论和来源标记，确保重启后仍能区分纯导入记录与本机执行。
         init(fingerprint: CompressedFingerprint, activity: TaskActivity, limited: Bool) {
             self.fingerprint = fingerprint; phase = activity.phase; detail = activity.detail
-            lastEventAt = activity.lastEventAt; startedAt = activity.startedAt; self.limited = limited
+            lastEventAt = activity.lastEventAt; startedAt = activity.startedAt
+            attachmentSetupParentID = activity.attachmentSetupParentID
+            self.limited = limited
             isTeamChatImport = activity.isTeamChatImport
         }
         var activity: TaskActivity {
             if isTeamChatImport { return .teamChatImport }
-            return TaskActivity(phase: phase, detail: detail, lastEventAt: lastEventAt, startedAt: startedAt)
+            var result = TaskActivity(phase: phase, detail: detail, lastEventAt: lastEventAt, startedAt: startedAt)
+            result.attachmentSetupParentID = attachmentSetupParentID
+            return result
         }
     }
-    private struct File: Codable { var version = 2; var entries: [String: Entry] }
+    private struct File: Codable { var version = 3; var entries: [String: Entry] }
     let url: URL
     init(url: URL) { self.url = url }
 
     /// 读不到或格式不对就当没有缓存，照常重新解压。
     func load() -> [String: Entry] {
-        guard let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data), file.version == 2 else { return [:] }
+        guard let data = try? Data(contentsOf: url), let file = try? JSONDecoder().decode(File.self, from: data) else { return [:] }
+        // v2 缺附属来源证据。保留明确结束的历史记录，避免升级后集中重读。
+        if file.version == 2 { return file.entries.filter { $0.value.phase.isFinished || $0.value.phase == .failed } }
+        guard file.version == 3 else { return [:] }
         return file.entries
     }
 

@@ -14,7 +14,7 @@ let package = Package(
         .systemLibrary(name: "CSQLite"),
         .target(name: "CZstd", exclude: ["PROVENANCE.md", "vendor/LICENSE", "vendor/COPYING"], sources: ["CZstd.c", "vendor/lib/common", "vendor/lib/decompress"], publicHeadersPath: "include", cSettings: [.define("ZSTD_DISABLE_ASM")]),
         .target(name: "CodexTopCore", dependencies: ["CSQLite", "CZstd"]),
-        .executableTarget(name: "CodexTop", dependencies: ["CodexTopCore"]),
+        .executableTarget(name: "CodexTop", dependencies: ["CodexTopCore", "CZstd"]),
         .executableTarget(name: "CodexTopInspect", dependencies: ["CodexTopCore"]),
         .executableTarget(name: "CodexTopClaudeHook", dependencies: ["CodexTopCore"]),
         .testTarget(name: "CodexTopCoreTests", dependencies: ["CodexTopCore", "CSQLite"]),

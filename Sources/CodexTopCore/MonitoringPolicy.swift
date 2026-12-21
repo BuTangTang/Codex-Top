@@ -138,6 +138,22 @@ public enum MonitoringPolicy {
                 if !preferences.excludedIDs.contains(root) { preferences.selectedIDs.insert(root) }
             }
         }
+        // 旧版可能把附属会话当成独立任务。手选随归根迁移，尊重根任务的手动排除。
+        // 纯初始化产生的自动关注不转给主会话；父项缺失、读取未定时不清理旧选择。
+        for task in tasks where task.isAttachedThread && preferences.selectedIDs.contains(task.id) {
+            guard let root = graph.rootIDs[task.id], root != task.id else { continue }
+            let manual = preferences.retentionProtectedIDs?.contains(task.id) == true
+            if manual || !task.isAttachmentSetup {
+                guard (manual || task.activity.phase != .unknown), !preferences.excludedIDs.contains(root) else { continue }
+                preferences.selectedIDs.insert(root)
+                if manual {
+                    preferences.retentionProtectedIDs?.remove(task.id)
+                    preferences.retentionProtectedIDs?.insert(root)
+                    preferences.automaticallyRemovedIDs?.remove(root)
+                }
+            }
+            preferences.selectedIDs.remove(task.id)
+        }
         applyRetention(&preferences, graph: graph, now: now)
         // 旧版可能已自动关注纯导入历史。保留选择器里的手动关注和有本机子任务的根。
         // 不记入排除名单，本机开始续聊后仍能按原有策略加入。
@@ -230,7 +246,7 @@ public struct TaskGraph: Sendable {
         for task in tasks {
             let rootID = resolved[task.id]
             if rootID == task.id { rootTasks.append(task) }
-            else { grouped[rootID ?? task.id, default: []].append(task) }
+            else if !task.isAttachmentSetup { grouped[rootID ?? task.id, default: []].append(task) }
         }
         roots = rootTasks
         children = grouped
